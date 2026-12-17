@@ -46,6 +46,7 @@ const fbDB = firebase.firestore();
 const auth = firebase.auth();
 
 auth.onAuthStateChanged(user => {
+  encerrarSessao();
   if (user) {
     document.getElementById('login-screen').style.display = 'none';
     document.getElementById('app-container').style.display = 'block';
@@ -78,62 +79,186 @@ let cp = { co:1, v:1, c:1, e:1, cl:1, r:1 };
 let activeFilter = null; 
 let kbQ = '';
 
-const DB = {
-  get: k => MEM[k] || [],
-  set: (k, v) => {
-    MEM[k] = v;
-    if(auth.currentUser) {
-      fbDB.collection('banco_personalise').doc(k).set({ lista: v }).catch(e => {
-          toast("Aviso: Falha ao salvar na nuvem.", true);
-      });
+const ref = key => fbDB.collection('banco_personalise').doc(key);
+function lista(snapshot) {
+  if (!snapshot.exists) return [];
+  const items = snapshot.data().lista;
+  if (!Array.isArray(items)) throw Error('Lista inválida');
+  return items;
+}
+
+// Nunca grave padrões durante a renderização. Preserve inclusive colunas vazias.
+function completarColunas(cols, pedidos, criarTres = false) {
+  const result = cols.length ? [...cols] : [
+    {id:'c0', nome:'Novo Pedido', fixa:true},
+    {id:'c1', nome:'Produção', fixa:false}
+  ];
+  const ids = new Set(result.map(c => c.id));
+  const nomes = new Set(result.map(c => c.nome));
+  let numero = 1;
+  function incluir(id) {
+    while (nomes.has('Coluna ' + numero)) numero++;
+    result.push({id, nome:'Coluna ' + numero++, fixa:false});
+    ids.add(id);
+  }
+  for (const p of pedidos) {
+    if (p.colId && !ids.has(p.colId)) incluir(p.colId);
+  }
+  if (criarTres) {
+    while (result.length < 5) incluir('c' + uid());
+  }
+  return result;
+}
+
+function getCols() {
+  return completarColunas(DB.get(K.col), MEM[K.p]);
+}
+
+async function recuperarColunas() {
+  await fbDB.runTransaction(async tx => {
+    const col = await tx.get(ref(K.col));
+    const pedidos = lista(await tx.get(ref(K.p)));
+    const cols = lista(col);
+    // Completar as três colunas apenas uma vez no quadro padrão afetado.
+    const padrao = cols.length === 2 && cols.some(c => c.id === 'c0') &&
+      cols.some(c => c.id === 'c1') && !col.data().colunasRecuperadas;
+    const novas = completarColunas(cols, pedidos, padrao);
+    if (novas.length !== cols.length) {
+      tx.set(ref(K.col), {lista:novas, colunasRecuperadas:true}, {merge:true});
     }
+  });
+}
+
+function iguais(a, b) {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+// Aplique somente as diferenças locais sobre a versão atual do servidor.
+function reconciliar(key, antes, depois, atual) {
+  if (iguais(antes, atual)) return depois;
+  if (key === K.col) throw Error('Colunas alteradas em outro dispositivo');
+  function indexar(items) {
+    const mapa = new Map(items.map(item => [item.id, item]));
+    if (mapa.size !== items.length || items.some(item => !item.id)) throw Error('IDs inválidos');
+    return mapa;
+  }
+  const base = indexar(antes), local = indexar(depois), remoto = indexar(atual);
+  const novos = depois.filter(item => !base.has(item.id));
+  for (const id of new Set([...base.keys(), ...local.keys()])) {
+    if (iguais(base.get(id), local.get(id))) continue;
+    if (!iguais(base.get(id), remoto.get(id))) throw Error('Registro alterado em outro dispositivo');
+    if (local.has(id)) remoto.set(id, local.get(id));
+    else remoto.delete(id);
+  }
+  return [...novos, ...atual.filter(item => remoto.has(item.id)).map(item => remoto.get(item.id))];
+}
+
+let sessao;
+const DB = {
+  get: k => structuredClone(MEM[k] || []),
+  set(k, v) {
+    const s = sessao;
+    if (!s?.pronta || !auth.currentUser || s.salvando) throw Error('Sincronização indisponível');
+    // Uma ação pode alterar pedidos, vendas e estoque no mesmo evento.
+    if (!s.alteracoes.size) queueMicrotask(() => salvar(s));
+    if (!s.alteracoes.has(k)) s.alteracoes.set(k, MEM[k]);
+    MEM[k] = structuredClone(v);
   }
 };
 
-function getCols(){
-  const c = DB.get(K.col);
-  if(c && c.length) return c;
-  const d = [{id:'c0',nome:'Novo Pedido',fixa:true}, {id:'c1',nome:'Produção',fixa:false}];
-  DB.set(K.col, d);
-  return d;
+async function salvar(s) {
+  if (sessao !== s) return;
+  s.salvando = true;
+  const app = document.getElementById('app-container');
+  app.inert = true;
+  const mudancas = [...s.alteracoes].map(([k, antes]) => ({k, antes, depois:MEM[k]}));
+  try {
+    const gravados = await fbDB.runTransaction(async tx => {
+      const resultado = {};
+      const leituras = await Promise.all(mudancas.map(m => tx.get(ref(m.k))));
+      const col = mudancas.find(m => m.k === K.col);
+      if (col) {
+        const pedidos = lista(await tx.get(ref(K.p)));
+        const removidas = col.antes.filter(c => !col.depois.some(d => d.id === c.id));
+        if (pedidos.some(p => removidas.some(c => c.id === (p.colId || col.antes[0]?.id)))) {
+          throw Error('Coluna em uso');
+        }
+      }
+      mudancas.forEach(({k, antes, depois}, i) => {
+        const items = reconciliar(k, antes, depois, lista(leituras[i]));
+        resultado[k] = items;
+        tx.set(ref(k), {lista:items}, {merge:true});
+      });
+      return resultado;
+    });
+    if (sessao !== s) return;
+    Object.assign(MEM, gravados);
+    s.aoSalvar?.();
+    if (s.mensagem) toast(s.mensagem);
+  } catch (erro) {
+    if (sessao !== s) return;
+    for (const {k, antes} of mudancas) MEM[k] = antes;
+    alert('Alteração não salva. Confira a conexão e os dados atualizados antes de tentar novamente.');
+  } finally {
+    if (sessao === s) {
+      Object.assign(MEM, s.recebidos);
+      s.aoSalvar = null;
+      s.mensagem = null;
+      s.recebidos = {};
+      s.alteracoes.clear();
+      s.salvando = false;
+      app.inert = false;
+      atualizarTelaAtual();
+    }
+  }
 }
 
-let firstLoad = true;
+function encerrarSessao() {
+  sessao?.cancelar.forEach(cancelar => cancelar());
+  sessao = null;
+}
+
 async function iniciarApp() {
-  document.getElementById('loader').classList.remove('off'); 
-  let loaded = 0;
-  const keys = Object.values(K);
-  
-  keys.forEach(k => {
-    fbDB.collection('banco_personalise').doc(k).onSnapshot((docSnap) => {
-      if(docSnap.exists) {
-          MEM[k] = docSnap.data().lista || [];
-      } else {
-          if(k === K.col) {
-              MEM[k] = [{id:'c0',nome:'Novo Pedido',fixa:true}, {id:'c1',nome:'Produção',fixa:false}];
-              if(auth.currentUser) fbDB.collection('banco_personalise').doc(k).set({ lista: MEM[k] });
-          } else {
-              MEM[k] = [];
-          }
+  const loader = document.getElementById('loader');
+  loader.classList.remove('off');
+  document.getElementById('app-container').inert = false;
+  const s = sessao = {cancelar:[], alteracoes:new Map(), recebidos:{}, pronta:false};
+  const pendentes = new Set(Object.values(K));
+  function falha() {
+    if (s !== sessao) return;
+    encerrarSessao();
+    loader.textContent = 'Não foi possível sincronizar. Confira a conexão e recarregue a página.';
+    loader.classList.remove('off');
+    document.getElementById('app-container').inert = true;
+  }
+  try {
+    await recuperarColunas();
+  } catch (erro) {
+    return falha();
+  }
+  if (s !== sessao) return;
+  for (const k of Object.values(K)) {
+    s.cancelar.push(ref(k).onSnapshot({includeMetadataChanges:true}, snap => {
+      if (s !== sessao || snap.metadata.fromCache || snap.metadata.hasPendingWrites) return;
+      let items;
+      try { items = lista(snap); } catch (erro) { return falha(); }
+      if (s.salvando) {
+        s.recebidos[k] = items;
+        return;
       }
-      
-      if(firstLoad) {
-          loaded++;
-          if(loaded === keys.length) {
-              updDL(); 
-              document.getElementById('loader').classList.add('off');
-              goTo(1); 
-              initDragToScroll(); 
-              toast("✅ Conectado com sucesso!");
-              firstLoad = false;
-          }
-      } else {
-          if (!docSnap.metadata.hasPendingWrites) atualizarTelaAtual();
+      MEM[k] = items;
+      pendentes.delete(k);
+      if (s.pronta) atualizarTelaAtual();
+      else if (!pendentes.size) {
+        s.pronta = true;
+        updDL();
+        loader.classList.add('off');
+        goTo(1);
+        initDragToScroll();
+        toast('✅ Conectado com sucesso!');
       }
-    }, (erro) => {
-      if(firstLoad) document.getElementById('loader').innerHTML = `<h2 style="color:var(--no)">⚠️ Erro de Permissão</h2>`;
-    });
-  });
+    }, falha));
+  }
 }
 
 function atualizarTelaAtual() {
@@ -158,7 +283,12 @@ const isL=d=>d&&d<hj();
 const isT=d=>d===hj();
 function gv(id){const e=document.getElementById(id);return e?e.value:''}
 function sv(id,v){const e=document.getElementById(id);if(e)e.textContent=v;}
-function toast(m,e=false){const t=document.getElementById('toast');t.textContent=m;t.style.background=e?'var(--no)':'var(--pd)';t.classList.add('on');setTimeout(()=>t.classList.remove('on'),2700);}
+function toast(m,e=false){
+  if (!e && sessao?.alteracoes.size && !sessao.salvando) {
+    sessao.mensagem = m;
+    return;
+  }
+  const t=document.getElementById('toast');t.textContent=m;t.style.background=e?'var(--no)':'var(--pd)';t.classList.add('on');setTimeout(()=>t.classList.remove('on'),2700);}
 function CM(id){document.getElementById(id).classList.remove('on')}
 function OM(id){document.getElementById(id).classList.add('on')}
 function conf(m,cb){document.getElementById('cfm').textContent=m;OM('mcf');document.getElementById('cfo').onclick=()=>{cb();CM('mcf')}}
@@ -365,7 +495,9 @@ function renderKB(){
 
   new Sortable(board,{animation:150,draggable:'.kc',handle:'.kch',filter:'.bc',ghostClass:'sortable-ghost',onEnd:evt=>{
     const ids=Array.from(board.querySelectorAll('.kc')).map(el=>el.dataset.colId);
-    const old=getCols(); const nw=ids.map(id=>old.find(c=>c.id===id)).filter(Boolean); DB.set(K.col,nw);
+    const old=getCols();
+    if(new Set(ids).size !== old.length || old.some(c => !ids.includes(c.id))) return renderKB();
+    const nw=ids.map(id=>old.find(c=>c.id===id)).filter(Boolean); DB.set(K.col,nw);
   }});
   document.querySelectorAll('.kcb').forEach(el=>new Sortable(el,{group:'kanban',animation:150,ghostClass:'sortable-ghost',onEnd:evt=>{
     const pId=evt.item.dataset.id; const toId=evt.to.dataset.colId; const ps=DB.get(K.p); const i=ps.findIndex(p=>p.id===pId);
@@ -407,8 +539,11 @@ function addCard(){
   });
   DB.set(K.p,ps);
   
-  document.getElementById('ifc').value='';document.getElementById('ifd').value='';document.getElementById('ifv').value='';document.getElementById('ifs').value='';document.getElementById('ift').value='';document.getElementById('ife').value='';
-  CM('mnp'); atualizarKanbanEAlertas(); toast("Pedido Adicionado!");
+  sessao.aoSalvar = () => {
+    for (const campo of ['ifc','ifd','ifv','ifs','ift','ife']) document.getElementById(campo).value = '';
+    CM('mnp');
+  };
+  toast("Pedido Adicionado!");
 }
 
 let actPed=null,edColId=null;
