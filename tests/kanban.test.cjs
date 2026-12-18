@@ -19,11 +19,11 @@ function simulador() {
     }
   };
   const ctx = {store, fbDB:db, structuredClone, queueMicrotask, auth:{currentUser:{}},
-    document:{getElementById:()=>({})}, atualizarTelaAtual(){}, alert(){ctx.erro=true;}};
+    document:{getElementById:()=>({})}, atualizarTelaAtual(){}, alert(mensagem){ctx.erro=mensagem;}};
   vm.runInNewContext(js.slice(js.indexOf('const K ='), js.indexOf('function encerrarSessao')) + `
     const uid = () => Math.random().toString(36);
     sessao = {pronta:true, alteracoes:new Map(), recebidos:{}};
-    Object.assign(this, {DB, MEM, recuperarColunas, getCols});
+    Object.assign(this, {DB, MEM, sessao, recuperarColunas, getCols});
   `,ctx);
   return ctx;
 }
@@ -52,6 +52,71 @@ test('exibe todos os grupos sem gravar durante a renderização',()=>{
 });
 
 const esperar = () => new Promise(resolve=>setImmediate(resolve));
+
+for (const [acao, alterar] of [
+  ['mover', p => [{...p, colId:'c1'}]],
+  ['editar', p => [{...p, valor:35}]],
+  ['excluir', () => []]
+]) {
+  test(`${acao} pedido com os mesmos campos em outra ordem no Firestore`, async () => {
+    const s = simulador();
+    const p = {id:'p', colId:'c0', valor:20, detalhes:{pago:false, entrega:null}};
+    s.MEM.pedidos = [p];
+    s.store.pedidos.lista = [{detalhes:{entrega:null, pago:false}, valor:20, colId:'c0', id:'p'}];
+    const esperado = alterar(p);
+    s.DB.set('pedidos', esperado);
+    await esperar();
+    assert.equal(s.erro, undefined);
+    assert.deepEqual(s.store.pedidos.lista, esperado);
+  });
+}
+
+test('mover mantém a alteração simultânea em outro pedido', async () => {
+  const s = simulador();
+  s.MEM.pedidos = [{id:'p', colId:'c0'}, {id:'outro', valor:10}];
+  s.store.pedidos.lista = [{colId:'c0', id:'p'}, {id:'outro', valor:20}];
+  const pedidos = s.DB.get('pedidos');
+  pedidos[0].colId = 'c1';
+  s.DB.set('pedidos', pedidos);
+  await esperar();
+  assert.equal(s.erro, undefined);
+  assert.equal(s.store.pedidos.lista[0].colId, 'c1');
+  assert.equal(s.store.pedidos.lista[1].valor, 20);
+});
+
+test('alteração real na ordem de uma lista impede exclusão concorrente', async () => {
+  const s = simulador();
+  s.MEM.pedidos = [{id:'p', itens:['a','b']}];
+  s.store.pedidos.lista = [{itens:['b','a'], id:'p'}];
+  s.DB.set('pedidos', []);
+  await esperar();
+  assert.match(s.erro, /registro.*alterado/i);
+  assert.equal(s.store.pedidos.lista.length, 1);
+});
+
+test('falha de permissão é diferenciada de indisponibilidade e mantém o pedido', async () => {
+  for (const [code, aviso] of [['permission-denied', /permissão/i], ['unavailable', /conexão/i]]) {
+    const s = simulador();
+    s.fbDB.runTransaction = async () => { throw Object.assign(Error('interno'), {code}); };
+    s.MEM.pedidos = [{id:'p'}];
+    s.DB.set('pedidos', []);
+    await esperar();
+    assert.match(s.erro, aviso);
+    assert.doesNotMatch(s.erro, /interno/);
+    assert.equal(s.MEM.pedidos.length, 1);
+  }
+});
+
+test('erro de tela após a confirmação não desfaz o pedido nem sugere repetir a gravação', async () => {
+  const s = simulador();
+  s.sessao.aoSalvar = () => { throw Error('Falha ao fechar o formulário'); };
+  s.DB.set('pedidos', [{id:'novo'}]);
+  await esperar();
+  assert.match(s.erro, /^Alteração salva/);
+  assert.equal(s.MEM.pedidos[0].id, 'novo');
+  assert.equal(s.store.pedidos.lista[0].id, 'novo');
+});
+
 test('preserva pedidos de dois aparelhos',async()=>{
   const s = simulador();
   s.store.pedidos.lista.push({id:'outro'});

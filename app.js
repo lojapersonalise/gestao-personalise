@@ -80,10 +80,12 @@ let activeFilter = null;
 let kbQ = '';
 
 const ref = key => fbDB.collection('banco_personalise').doc(key);
+class ErroDeDados extends Error {}
+
 function lista(snapshot) {
   if (!snapshot.exists) return [];
   const items = snapshot.data().lista;
-  if (!Array.isArray(items)) throw Error('Lista inválida');
+  if (!Array.isArray(items)) throw new ErroDeDados('A lista recebida está em formato inválido.');
   return items;
 }
 
@@ -130,23 +132,37 @@ async function recuperarColunas() {
 }
 
 function iguais(a, b) {
-  return JSON.stringify(a) === JSON.stringify(b);
+  if (Object.is(a, b)) return true;
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false;
+
+  // O Firestore pode devolver campos em outra ordem. Só a ordem das listas importa.
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return Array.isArray(a) && Array.isArray(b) && a.length === b.length &&
+      a.every((item, i) => iguais(item, b[i]));
+  }
+  const campos = Object.keys(a);
+  return campos.length === Object.keys(b).length &&
+    campos.every(campo => Object.hasOwn(b, campo) && iguais(a[campo], b[campo]));
 }
 
 // Aplique somente as diferenças locais sobre a versão atual do servidor.
 function reconciliar(key, antes, depois, atual) {
   if (iguais(antes, atual)) return depois;
-  if (key === K.col) throw Error('Colunas alteradas em outro dispositivo');
+  if (key === K.col) throw new ErroDeDados('As colunas mudaram. Confira o quadro atualizado e tente novamente.');
   function indexar(items) {
     const mapa = new Map(items.map(item => [item.id, item]));
-    if (mapa.size !== items.length || items.some(item => !item.id)) throw Error('IDs inválidos');
+    if (mapa.size !== items.length || items.some(item => !item.id)) {
+      throw new ErroDeDados(`Há registros sem identificação ou com identificação repetida em ${key}.`);
+    }
     return mapa;
   }
   const base = indexar(antes), local = indexar(depois), remoto = indexar(atual);
   const novos = depois.filter(item => !base.has(item.id));
   for (const id of new Set([...base.keys(), ...local.keys()])) {
     if (iguais(base.get(id), local.get(id))) continue;
-    if (!iguais(base.get(id), remoto.get(id))) throw Error('Registro alterado em outro dispositivo');
+    if (!iguais(base.get(id), remoto.get(id))) {
+      throw new ErroDeDados(`Um registro em ${key} foi alterado ou excluído. Confira os dados atualizados antes de tentar novamente.`);
+    }
     if (local.has(id)) remoto.set(id, local.get(id));
     else remoto.delete(id);
   }
@@ -166,12 +182,27 @@ const DB = {
   }
 };
 
+function mensagemFalhaAoSalvar(erro) {
+  if (erro instanceof ErroDeDados) return erro.message;
+  switch (erro?.code) {
+    case 'permission-denied': return 'Sua conta não tem permissão para salvar essa alteração.';
+    case 'unauthenticated': return 'Sua sessão expirou. Entre novamente.';
+    case 'unavailable':
+    case 'deadline-exceeded': return 'Não foi possível confirmar a gravação. Confira a conexão e recarregue a página antes de repetir a operação.';
+    case 'aborted': return 'Os dados mudaram durante a gravação. Confira a versão atualizada e tente novamente.';
+    case 'resource-exhausted': return 'O serviço atingiu um limite de uso. Tente novamente mais tarde.';
+    default: return 'Recarregue a página e confira os dados antes de tentar novamente.' +
+      (erro?.code ? ` (Código ${erro.code})` : '');
+  }
+}
+
 async function salvar(s) {
   if (sessao !== s) return;
   s.salvando = true;
   const app = document.getElementById('app-container');
   app.inert = true;
   const mudancas = [...s.alteracoes].map(([k, antes]) => ({k, antes, depois:MEM[k]}));
+  let confirmado = false;
   try {
     const gravados = await fbDB.runTransaction(async tx => {
       const resultado = {};
@@ -181,7 +212,7 @@ async function salvar(s) {
         const pedidos = lista(await tx.get(ref(K.p)));
         const removidas = col.antes.filter(c => !col.depois.some(d => d.id === c.id));
         if (pedidos.some(p => removidas.some(c => c.id === (p.colId || col.antes[0]?.id)))) {
-          throw Error('Coluna em uso');
+          throw new ErroDeDados('A coluna ainda tem pedidos. Mova os cartões antes de excluí-la.');
         }
       }
       mudancas.forEach(({k, antes, depois}, i) => {
@@ -192,13 +223,18 @@ async function salvar(s) {
       return resultado;
     });
     if (sessao !== s) return;
+    confirmado = true;
     Object.assign(MEM, gravados);
     s.aoSalvar?.();
     if (s.mensagem) toast(s.mensagem);
   } catch (erro) {
     if (sessao !== s) return;
+    if (confirmado) {
+      alert('Alteração salva. Recarregue a página para atualizar a tela.');
+      return;
+    }
     for (const {k, antes} of mudancas) MEM[k] = antes;
-    alert('Alteração não salva. Confira a conexão e os dados atualizados antes de tentar novamente.');
+    alert('Falha ao salvar. ' + mensagemFalhaAoSalvar(erro));
   } finally {
     if (sessao === s) {
       Object.assign(MEM, s.recebidos);
